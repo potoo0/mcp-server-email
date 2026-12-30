@@ -108,7 +108,14 @@ func (c *Client) dialTLS(ctx context.Context, addr string) connResult {
 		return connResult{nil, nil, fmt.Errorf("TLS connect to %s: %w", addr, err)}
 	}
 
-	return connResult{imapclient.New(tlsConn, nil), tlsConn, nil}
+	client := imapclient.New(tlsConn, nil)
+	if err := client.WaitGreeting(); err != nil {
+		_ = tlsConn.Close()
+
+		return connResult{nil, nil, fmt.Errorf("IMAP greeting: %w", err)}
+	}
+
+	return connResult{client, tlsConn, nil}
 }
 
 // forceClose closes the raw connection without waiting for the mutex.

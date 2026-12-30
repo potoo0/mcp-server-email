@@ -245,6 +245,19 @@ func TestClient_IsConnected_Nil(t *testing.T) {
 	}
 }
 
+func TestClient_IsConnected_Invalid(t *testing.T) {
+	t.Parallel()
+
+	client := &Client{
+		conn: &mockConnector{},
+	}
+	client.connInvalid.Store(true)
+
+	if client.IsConnected() {
+		t.Error("expected IsConnected to return false for an invalid connection")
+	}
+}
+
 func TestClient_Close_Nil(t *testing.T) {
 	t.Parallel()
 

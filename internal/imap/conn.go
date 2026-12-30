@@ -3,10 +3,13 @@ package imap
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/boutquin/mcp-server-email/internal/config"
@@ -136,6 +139,32 @@ func (c *Client) forceClose() {
 	}
 }
 
+// isClosedConnectionError reports whether err indicates that the underlying
+// connection can no longer be reused.
+func isClosedConnectionError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	if errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) {
+		return true
+	}
+
+	errStr := strings.ToLower(err.Error())
+
+	return strings.Contains(errStr, "use of closed network connection") ||
+		strings.Contains(errStr, "connection closed")
+}
+
+// imapIsRetryable extends the shared retry classifier with IMAP connection
+// closure errors that require reconnecting before the next attempt.
+func imapIsRetryable(err error) bool {
+	return isClosedConnectionError(err) || retry.IsRetryable(err)
+}
+
 // reconnect closes any existing connection and establishes a new one.
 // Called when connInvalid flag is set, indicating the connection was force-closed.
 func (c *Client) reconnect(ctx context.Context) error {
@@ -171,7 +200,7 @@ func (c *Client) reconnect(ctx context.Context) error {
 //
 //nolint:wrapcheck // retryOp is a thin delegation; callers wrap the error with operation context.
 func (c *Client) retryOp(ctx context.Context, op func() error) error {
-	return retry.WithRetry(ctx, c.retryCfg, c.limiter, retry.IsRetryable, func() error {
+	return retry.WithRetry(ctx, c.retryCfg, c.limiter, imapIsRetryable, func() error {
 		if c.connInvalid.Load() {
 			err := c.reconnect(ctx)
 			if err != nil {
@@ -179,7 +208,12 @@ func (c *Client) retryOp(ctx context.Context, op func() error) error {
 			}
 		}
 
-		return c.withTimeout(ctx, op)
+		err := c.withTimeout(ctx, op)
+		if isClosedConnectionError(err) {
+			c.connInvalid.Store(true)
+		}
+
+		return err
 	})
 }
 

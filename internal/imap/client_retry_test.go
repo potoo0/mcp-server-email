@@ -3,6 +3,8 @@ package imap
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -162,6 +164,81 @@ func TestRetry_MaxRetriesExceeded(t *testing.T) {
 
 	if !strings.Contains(err.Error(), "connection reset") {
 		t.Errorf("expected original error wrapped, got: %v", err)
+	}
+}
+
+func TestIMAPIsRetryable_ConnectionClosed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"net closed", net.ErrClosed, true},
+		{"wrapped net closed", fmt.Errorf("read: %w", net.ErrClosed), true},
+		{"EOF", io.EOF, true},
+		{"unexpected EOF", io.ErrUnexpectedEOF, true},
+		{"closed pipe", io.ErrClosedPipe, true},
+		{"closed network string", errors.New("use of closed network connection"), true}, //nolint:err113 // test-only
+		{"connection closed string", errors.New("connection closed"), true},             //nolint:err113 // test-only
+		{"auth failure", errAuthFailed, false},
+		{"generic error", errMock, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := imapIsRetryable(tt.err); got != tt.want {
+				t.Errorf("imapIsRetryable(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRetry_ClosedConnectionTriggersReconnect(t *testing.T) {
+	t.Parallel()
+
+	c := newTestClient(time.Second)
+	c.account = &config.Account{
+		ID:       "test",
+		IMAPHost: "localhost",
+		IMAPPort: 993,
+	}
+	c.conn = &mockConnector{}
+	c.retryCfg.BaseDelay = time.Millisecond
+	c.retryCfg.MaxDelay = 5 * time.Millisecond
+
+	var dialAttempts atomic.Int32
+
+	c.dialConn = func(_ context.Context, _ string) connResult {
+		dialAttempts.Add(1)
+
+		return connResult{err: errDialFailed}
+	}
+
+	var opAttempts atomic.Int32
+
+	err := c.retryOp(t.Context(), func() error {
+		opAttempts.Add(1)
+
+		return fmt.Errorf("select INBOX: %w", net.ErrClosed)
+	})
+	if err == nil {
+		t.Fatal("expected reconnect failure")
+	}
+
+	if !strings.Contains(err.Error(), "reconnect failed") {
+		t.Errorf("expected reconnect failure, got: %v", err)
+	}
+
+	if opAttempts.Load() != 1 {
+		t.Errorf("operation attempts = %d, want 1", opAttempts.Load())
+	}
+
+	if dialAttempts.Load() != 1 {
+		t.Errorf("dial attempts = %d, want 1", dialAttempts.Load())
 	}
 }
 
